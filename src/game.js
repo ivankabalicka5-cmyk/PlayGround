@@ -31,14 +31,21 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
 const damp = (a, b, l, dt) => lerp(a, b, 1 - Math.exp(-l * dt));
 
-const renderer = new THREE.WebGLRenderer({ canvas: dom.canvas, antialias: true, powerPreference: 'high-performance', stencil: false });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.55));
+const coarseDevice = matchMedia('(pointer: coarse)').matches || isTouch;
+const cpuCount = navigator.hardwareConcurrency || 4;
+const quality = coarseDevice || cpuCount <= 4 ? 'low' : 'high';
+const qualitySettings = quality === 'low'
+  ? { pixelRatio: 1, shadowSize: 1024, samples: 0, bloom: false, dust: 260, botShadows: false }
+  : { pixelRatio: 1.55, shadowSize: 2048, samples: 4, bloom: true, dust: 800, botShadows: true };
+
+const renderer = new THREE.WebGLRenderer({ canvas: dom.canvas, antialias: quality === 'high', powerPreference: 'high-performance', stencil: false });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, qualitySettings.pixelRatio));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.08;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = quality === 'high' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0xc7a276, .0046);
@@ -73,15 +80,17 @@ const envMap = createEnvironment();
 scene.environment = envMap; scene.environmentIntensity = .42;
 viewScene.environment = envMap; viewScene.environmentIntensity = .5;
 
-const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, { type: THREE.HalfFloatType, samples: 4 });
+const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, { type: THREE.HalfFloatType, samples: qualitySettings.samples });
 const composer = new EffectComposer(renderer, rt);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), .30, .52, .91);
-composer.addPass(bloom);
+const bloom = qualitySettings.bloom
+  ? new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), .30, .52, .91)
+  : null;
+if (bloom) composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
 const textures = createTextures(renderer);
-const world = createWorld(scene, textures);
+const world = createWorld(scene, textures, { dustCount: qualitySettings.dust, shadowSize: qualitySettings.shadowSize });
 const audio = new AudioEngine();
 let menuRig = null, menuRig2 = null;
 
@@ -454,12 +463,26 @@ function transferBomb(deadBot) {
   for (const b of candidates) { const d = b.pos.distanceToSquared(deadBot.pos); if (d < bd) { bd = d; best = b; } }
   best.isCarrier = true; best.roleSpot = state.tSite.plant.clone(); best.dest.copy(best.roleSpot); best.path = [];
 }
+const losCache = new Map();
+const losOrigin = new THREE.Vector3();
+const losTarget = new THREE.Vector3();
+const losDir = new THREE.Vector3();
 function hasLOS(fromPos, toPos) {
-  const origin = fromPos.clone(); origin.y = 1.5;
-  const target = toPos.clone(); target.y = 1.15;
-  const dir = target.clone().sub(origin); const dist = dir.length(); dir.normalize();
-  const hit = world.raycast(origin, dir, dist + .2);
-  return !hit || hit.distance > dist - .35;
+  const key = `${Math.round(fromPos.x * 2)}:${Math.round(fromPos.z * 2)}:${Math.round(toPos.x * 2)}:${Math.round(toPos.z * 2)}`;
+  const now = state.time;
+  const cached = losCache.get(key);
+  if (cached && now - cached.time < .12) return cached.visible;
+  losOrigin.set(fromPos.x, 1.5, fromPos.z);
+  losTarget.set(toPos.x, 1.15, toPos.z);
+  losDir.subVectors(losTarget, losOrigin); const dist = losDir.length(); losDir.normalize();
+  const hit = world.raycast(losOrigin, losDir, dist + .2);
+  const visible = !hit || hit.distance > dist - .35;
+  losCache.set(key, { time: now, visible });
+  if (losCache.size > 160) {
+    const oldest = losCache.keys().next().value;
+    losCache.delete(oldest);
+  }
+  return visible;
 }
 function eyePos(entity) { return new THREE.Vector3(entity.pos.x, entity.alive ? 1.52 : .3, entity.pos.z); }
 function chestPos(entity) { return new THREE.Vector3(entity.pos.x, entity.alive ? 1.15 : .4, entity.pos.z); }
@@ -907,21 +930,27 @@ function pips(el, count, total = 5) {
 function fmtTime(s) { s = Math.max(0, Math.ceil(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
 function updateHud(force = false) {
   const ctA = aliveCount('ct'), tA = aliveCount('t');
-  dom.ctScore.textContent = state.ctScore; dom.tScore.textContent = state.tScore;
-  if (force || state.lastHud.ctA !== ctA) { pips(dom.ctAlive, ctA); pips(dom.tAlive, tA); state.lastHud.ctA = ctA; state.lastHud.tA = tA; }
-  dom.roundTime.textContent = fmtTime(state.bombPlanted ? state.bombTime : state.roundTime);
-  dom.phaseLabel.textContent = state.phase === 'freeze' ? 'BUY PHASE' : state.phase === 'live' ? 'LIVE' : state.phase === 'roundEnd' ? 'ROUND OVER' : 'STANDBY';
+  if (state.lastHud.ctScore !== state.ctScore) { dom.ctScore.textContent = state.ctScore; state.lastHud.ctScore = state.ctScore; }
+  if (state.lastHud.tScore !== state.tScore) { dom.tScore.textContent = state.tScore; state.lastHud.tScore = state.tScore; }
+  if (force || state.lastHud.ctA !== ctA || state.lastHud.tA !== tA) { pips(dom.ctAlive, ctA); pips(dom.tAlive, tA); state.lastHud.ctA = ctA; state.lastHud.tA = tA; }
+  const roundText = fmtTime(state.bombPlanted ? state.bombTime : state.roundTime);
+  if (state.lastHud.roundText !== roundText) { dom.roundTime.textContent = roundText; state.lastHud.roundText = roundText; }
+  const phaseText = state.phase === 'freeze' ? 'BUY PHASE' : state.phase === 'live' ? 'LIVE' : state.phase === 'roundEnd' ? 'ROUND OVER' : 'STANDBY';
+  if (state.lastHud.phaseText !== phaseText) { dom.phaseLabel.textContent = phaseText; state.lastHud.phaseText = phaseText; }
   updateVitals(); updateAmmoDom();
+  let objectiveText;
   if (state.bombPlanted) {
-    dom.bombTimer.textContent = fmtTime(state.bombTime); dom.bombTimer.classList.remove('hidden');
-    dom.objectiveText.textContent = 'DEVICE ARMED // DEFUSE THE BOMB';
+    const bombText = fmtTime(state.bombTime);
+    if (state.lastHud.bombText !== bombText) { dom.bombTimer.textContent = bombText; state.lastHud.bombText = bombText; }
+    dom.bombTimer.classList.remove('hidden');
+    objectiveText = 'DEVICE ARMED // DEFUSE THE BOMB';
   } else {
     dom.bombTimer.classList.add('hidden');
-    if (state.phase === 'freeze') dom.objectiveText.textContent = 'PREPARE FOR CONTACT';
-    else if (state.phase === 'live') dom.objectiveText.textContent = 'ELIMINATE ALL HOSTILES OR DEFEND THE SITES';
-    else dom.objectiveText.textContent = 'ROUND COMPLETE';
+    objectiveText = state.phase === 'freeze' ? 'PREPARE FOR CONTACT' : state.phase === 'live' ? 'ELIMINATE ALL HOSTILES OR DEFEND THE SITES' : 'ROUND COMPLETE';
   }
-  dom.crosshair.style.setProperty('--gap', (5 + clamp(player.moveAmount * 6 + player.kickZ * 25 + (player.ads ? -2 : 0), 0, 12)).toFixed(1) + 'px');
+  if (state.lastHud.objectiveText !== objectiveText) { dom.objectiveText.textContent = objectiveText; state.lastHud.objectiveText = objectiveText; }
+  const gap = (5 + clamp(player.moveAmount * 6 + player.kickZ * 25 + (player.ads ? -2 : 0), 0, 12)).toFixed(1);
+  if (state.lastHud.crosshairGap !== gap) { dom.crosshair.style.setProperty('--gap', gap + 'px'); state.lastHud.crosshairGap = gap; }
 }
 function updateRadar() {
   if (!radarBg) return;
@@ -1227,9 +1256,9 @@ function render(now) {
 
 function onResize() {
   const w = window.innerWidth, h = window.innerHeight;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.55));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, qualitySettings.pixelRatio));
   renderer.setSize(w, h);
-  composer.setSize(w, h); bloom.setSize(w, h);
+  composer.setSize(w, h); if (bloom) bloom.setSize(w, h);
   camera.aspect = w / h; camera.updateProjectionMatrix();
   viewCamera.aspect = w / h; viewCamera.updateProjectionMatrix();
 }

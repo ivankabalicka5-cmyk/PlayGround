@@ -7,7 +7,8 @@ function hash(x, z) {
   return n - Math.floor(n);
 }
 
-export function createWorld(scene, T) {
+export function createWorld(scene, T, options = {}) {
+  const quality = { dustCount: options.dustCount ?? 800, shadowSize: options.shadowSize ?? 2048 };
   const group = new THREE.Group();
   group.name = 'dustWorld';
   scene.add(group);
@@ -567,7 +568,7 @@ export function createWorld(scene, T) {
   const sun = new THREE.DirectionalLight(0xffd7a0, 3.25);
   sun.position.set(36, 54, 22); sun.target.position.set(-6, 0, -8); scene.add(sun.target); scene.add(sun);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.mapSize.set(quality.shadowSize, quality.shadowSize);
   sun.shadow.camera.left = -62; sun.shadow.camera.right = 62; sun.shadow.camera.top = 62; sun.shadow.camera.bottom = -62;
   sun.shadow.camera.near = 1; sun.shadow.camera.far = 150; sun.shadow.bias = -.0003; sun.shadow.normalBias = .035;
   const fill = new THREE.DirectionalLight(0x7aa0c0, .42); fill.position.set(-35, 20, -20); scene.add(fill);
@@ -577,7 +578,7 @@ export function createWorld(scene, T) {
   sunSprite.position.set(120, 120, 70); sunSprite.scale.set(60, 60, 1); group.add(sunSprite);
 
   // ===== DUST =====
-  const dustCount = 800;
+  const dustCount = quality.dustCount;
   const dustGeo = new THREE.BufferGeometry(); const dpos = new Float32Array(dustCount * 3); const dphase = new Float32Array(dustCount);
   for (let i = 0; i < dustCount; i++) {
     dpos[i * 3] = -48 + Math.random() * 96; dpos[i * 3 + 1] = Math.random() * 14; dpos[i * 3 + 2] = -49 + Math.random() * 98; dphase[i] = Math.random() * 10;
@@ -711,16 +712,22 @@ export function createWorld(scene, T) {
     { id: 'B', center: siteB, plant: new THREE.Vector3(33.5, 0, -11), radius: 7 }
   ];
 
+  let dustAcc = 0;
   function update(t, dt) {
-    // dust drift
-    const p = dustGeo.attributes.position;
-    for (let i = 0; i < dustCount; i++) {
-      let y = p.getY(i) + dt * (.12 + (i % 7) * .035);
-      let x = p.getX(i) + dt * .24 * Math.sin(t * .15 + dphase[i]);
-      if (y > 14) y = .2;
-      p.setY(i, y); p.setX(i, x);
+    // Dust and ambience are throttled to 30 Hz; visual motion remains smooth enough.
+    dustAcc += dt;
+    if (dustAcc >= 1 / 30) {
+      const particleDt = Math.min(dustAcc, .08);
+      dustAcc = 0;
+      const p = dustGeo.attributes.position;
+      for (let i = 0; i < dustCount; i++) {
+        let y = p.getY(i) + particleDt * (.12 + (i % 7) * .035);
+        let x = p.getX(i) + particleDt * .24 * Math.sin(t * .15 + dphase[i]);
+        if (y > 14) y = .2;
+        p.setY(i, y); p.setX(i, x);
+      }
+      p.needsUpdate = true;
     }
-    p.needsUpdate = true;
     for (const palm of details.palms) palm.rotation.z = Math.sin(t * .55 + palm.position.x) * .007;
     for (const m of details.cloths) m.rotation.z = Math.sin(t * .7 + m.position.z) * .014;
     braziers.forEach((b, i) => {
